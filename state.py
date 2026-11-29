@@ -52,7 +52,7 @@ class IpoInput(BaseModel):
     listingPrice: int | None = Field(default=None, strict=True, ge=0, le=9_007_199_254_740_991)
     issueSize: int | None = Field(default=None, strict=True, ge=0, le=9_007_199_254_740_991)
     participated: Literal["Yes", "No", "Need to Participate"] | None = None
-    status: Literal["Allotted", "Not allotted", "Waiting", "Not participated"] | None = None
+    status: Literal["Allotted", "Not allotted", "Waiting", "Not participated", "After listing"] | None = None
     observations: str = Field(default="", max_length=10000)
 
 
@@ -64,9 +64,9 @@ class StockAnalysisInput(BaseModel):
     category: str = Field(default="", max_length=100)
     mainBusiness: str = Field(default="", max_length=10000)
     investment: str = Field(default="", max_length=200)
-    purchased: Literal["Continuous", "Yes", "No", ""] = ""
-    marketCapital: int | None = Field(default=None, strict=True, ge=0, le=9_007_199_254_740_991)
+    purchased: Literal["Continuous", "Yes", "No", "Need to buy", ""] = ""
+    marketCapital: float | None = Field(default=None, strict=True, ge=0, le=9_007_199_254_740_991, allow_inf_nan=False)
     entryDate: date | None = None
-    mp: int | None = Field(default=None, strict=True, ge=0, le=9_007_199_254_740_991)
+    mp: float | None = Field(default=None, strict=True, ge=0, le=9_007_199_254_740_991, allow_inf_nan=False)
     monthlyQtyRange: int | None = Field(default=None, strict=True, ge=0, le=9_007_199_254_740_991)
     observation: str = Field(default="", max_length=10000)
