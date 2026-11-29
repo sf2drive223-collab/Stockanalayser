@@ -4,17 +4,19 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Annotated, Literal
 import os
+import re
 from uuid import uuid4
 from asyncio import to_thread
 
 from dotenv import load_dotenv
 from bson import ObjectId
-from fastapi import FastAPI, HTTPException, Path, Query, status
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Path, Query, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
-from pymongo import AsyncMongoClient
+from pymongo import AsyncMongoClient, ReturnDocument
+from auth import current_account, require_admin, router as auth_router
 from tools import break_even_price, calculate, purchase_value, stock_details, stock_query, stock_summary
-from state import ObservationInput, PurchaseInput, StockCategoryFilter, TradeInput
+from state import IpoInput, ObservationInput, PurchaseInput, StockAnalysisInput, StockCategoryFilter, TradeInput
 from portfolio import transactions, positions, valuation, total_invested
 from upstox import market, MarketDataError
 from sectors import enrich_sectors
@@ -39,11 +41,18 @@ async def lifespan(app: FastAPI):
     await client.admin.command("ping")
     database = client[DATABASE_NAME]
     app.state.purchases = database[PURCHASES_COLLECTION]
-    yield
-    await client.close()
+    app.state.stock_analysis = database[f"{PURCHASES_COLLECTION}_stock_analysis"]
+    app.state.sessions = database[f"{PURCHASES_COLLECTION}_sessions"]
+    try:
+        await app.state.sessions.create_index("expiresAt", expireAfterSeconds=0)
+        yield
+    finally:
+        await client.close()
 
 
 app = FastAPI(title="Tradingapp API", version="1.0.0", lifespan=lifespan)
+admin = APIRouter(dependencies=[Depends(require_admin)])
+shared = APIRouter(dependencies=[Depends(current_account)])
 cors_origins = [
     origin.strip()
     for origin in os.getenv("CORS_ORIGINS", "http://localhost:8081").split(",")
@@ -54,7 +63,7 @@ app.add_middleware(
     allow_origins=cors_origins,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type"],
+    allow_headers=["Content-Type", "Authorization"],
 )
 
 def prepare_purchase(purchase: PurchaseInput) -> dict:
@@ -68,7 +77,7 @@ async def health():
     return {"status": "ok"}
 
 
-@app.post("/calculate")
+@admin.post("/calculate")
 async def calculate_trade(trade: TradeInput):
     return {
         "buyValue": purchase_value(trade.quantity, trade.buyPrice),
@@ -78,13 +87,21 @@ async def calculate_trade(trade: TradeInput):
     }
 
 
-@app.post("/purchases/prepare")
+@admin.get("/stock-suggestions")
+async def stock_suggestions(q: str = Query(default="", max_length=200)):
+    try:
+        return {"suggestions": await to_thread(market.suggest, q.strip())}
+    except MarketDataError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from None
+
+
+@admin.post("/purchases/prepare")
 async def prepare_local_purchase(purchase: PurchaseInput):
     # Validate and calculate a device record without writing anything to MongoDB.
     return {"id": str(uuid4()), **prepare_purchase(purchase)}
 
 
-@app.get("/purchases")
+@admin.get("/purchases")
 async def get_purchases(category: Literal["delivery", "intraday"] = "delivery"):
     # Records saved before categories were introduced are delivery purchases.
     query = {"category": category}
@@ -100,7 +117,7 @@ async def get_purchases(category: Literal["delivery", "intraday"] = "delivery"):
     return {"purchases": documents}
 
 
-@app.post("/purchases", status_code=status.HTTP_201_CREATED)
+@admin.post("/purchases", status_code=status.HTTP_201_CREATED)
 async def save_purchase(purchase: PurchaseInput):
     document = prepare_purchase(purchase)
     document["createdAt"] = datetime.now(timezone.utc)
@@ -108,7 +125,7 @@ async def save_purchase(purchase: PurchaseInput):
     return {"id": str(result.inserted_id)}
 
 
-@app.get("/observations")
+@admin.get("/observations")
 async def get_observations():
     cursor = app.state.purchases.find({"category": "observation"}).sort("createdAt", -1)
     documents = await cursor.to_list(length=None)
@@ -118,7 +135,7 @@ async def get_observations():
     return {"observations": documents}
 
 
-@app.get("/stocks")
+@admin.get("/stocks")
 async def get_stocks(
     category: StockCategoryFilter = "all",
     search: Annotated[str, Query(max_length=200)] = "",
@@ -132,7 +149,7 @@ async def get_stocks(
     return {"stocks": stocks, "sectorMessage": sector_message}
 
 
-@app.get("/portfolio")
+@admin.get("/portfolio")
 async def get_portfolio():
     # Portfolio totals always cover all saved cloud trades, independent of list filters.
     cursor = app.state.purchases.find({"$or": [
@@ -167,7 +184,7 @@ async def get_portfolio():
         return {**unavailable, "issues": [str(error)]}
 
 
-@app.get("/stocks/{stock_id}")
+@admin.get("/stocks/{stock_id}")
 async def get_stock(stock_id: Annotated[str, Path(min_length=1, max_length=200)]):
     # Support normal MongoDB ObjectIds and imported records with string IDs.
     query = {"_id": {"$in": [ObjectId(stock_id), stock_id]}} if ObjectId.is_valid(stock_id) else {"_id": stock_id}
@@ -177,7 +194,7 @@ async def get_stock(stock_id: Annotated[str, Path(min_length=1, max_length=200)]
     return {"stock": jsonable_encoder(stock_details(document), custom_encoder={ObjectId: str})}
 
 
-@app.post("/observations", status_code=status.HTTP_201_CREATED)
+@admin.post("/observations", status_code=status.HTTP_201_CREATED)
 async def save_observation(observation: ObservationInput):
     document = observation.model_dump(mode="json")
     document["category"] = "observation"
@@ -191,7 +208,7 @@ def observation_query(observation_id: str) -> dict:
     return {"_id": {"$in": ids}, "category": "observation"}
 
 
-@app.put("/observations/{observation_id}")
+@admin.put("/observations/{observation_id}")
 async def update_observation(
     observation_id: Annotated[str, Path(min_length=1, max_length=200)],
     observation: ObservationInput,
@@ -203,9 +220,94 @@ async def update_observation(
     return {"id": observation_id, **fields, "category": "observation"}
 
 
-@app.delete("/observations/{observation_id}")
+@admin.delete("/observations/{observation_id}")
 async def delete_observation(observation_id: Annotated[str, Path(min_length=1, max_length=200)]):
     result = await app.state.purchases.delete_one(observation_query(observation_id))
     if not result.deleted_count:
         raise HTTPException(status_code=404, detail="Observation not found.")
     return {"id": observation_id, "deleted": True}
+
+
+def serialize_ipo(document: dict) -> dict:
+    record = {key: value for key, value in document.items() if key not in {"_id", "createdAt"}}
+    amount = record.get("minimumInvestment")
+    if isinstance(amount, str):
+        cleaned = re.sub(r"^(?:₹|INR|Rs\.?)\s*", "", amount.strip(), flags=re.IGNORECASE)
+        if not amount.strip():
+            record["minimumInvestment"] = None
+        elif re.fullmatch(r"(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,2}(?:,[0-9]{2})+,[0-9]{3})(?:\.0+)?", cleaned):
+            digits = cleaned.split(".")[0].replace(",", "").lstrip("0") or "0"
+            if len(digits) <= 16 and int(digits) <= 9_007_199_254_740_991:
+                record["minimumInvestment"] = int(digits)
+    return {**record, "id": str(document["_id"])}
+
+
+@shared.get("/ipos")
+async def get_ipos():
+    cursor = app.state.purchases.find({"category": "IPO"}).sort("createdAt", -1)
+    documents = await cursor.to_list(length=None)
+    return {"ipos": [serialize_ipo(document) for document in documents]}
+
+
+@admin.post("/ipos", status_code=status.HTTP_201_CREATED)
+async def save_ipo(ipo: IpoInput):
+    fields = ipo.model_dump(mode="json")
+    document = {**fields, "category": "IPO", "createdAt": datetime.now(timezone.utc)}
+    result = await app.state.purchases.insert_one(document)
+    return {"id": str(result.inserted_id), **fields, "category": "IPO"}
+
+
+@admin.put("/ipos/{ipo_id}")
+async def update_ipo(ipo_id: Annotated[str, Path(min_length=1, max_length=200)], ipo: IpoInput):
+    ids = [ObjectId(ipo_id), ipo_id] if ObjectId.is_valid(ipo_id) else [ipo_id]
+    fields = ipo.model_dump(mode="json")
+    if "minimumInvestment" not in ipo.model_fields_set:
+        fields.pop("minimumInvestment")
+    document = await app.state.purchases.find_one_and_update(
+        {"_id": {"$in": ids}, "category": "IPO"}, {"$set": fields}, return_document=ReturnDocument.AFTER,
+    )
+    if document is None:
+        raise HTTPException(status_code=404, detail="IPO record not found.")
+    return serialize_ipo(document)
+
+
+def serialize_stock_analysis(document: dict) -> dict:
+    return {
+        **{key: value for key, value in document.items() if key not in {"_id", "createdAt"}},
+        "id": str(document["_id"]),
+    }
+
+
+@shared.get("/stock-analysis")
+async def get_stock_analysis():
+    cursor = app.state.stock_analysis.find({}, {"createdAt": 0}).sort("createdAt", -1)
+    documents = await cursor.to_list(length=None)
+    return {"entries": [serialize_stock_analysis(document) for document in documents]}
+
+
+@admin.post("/stock-analysis", status_code=status.HTTP_201_CREATED)
+async def save_stock_analysis(analysis: StockAnalysisInput):
+    fields = analysis.model_dump(mode="json")
+    document = {**fields, "createdAt": datetime.now(timezone.utc)}
+    result = await app.state.stock_analysis.insert_one(document)
+    return {"id": str(result.inserted_id), **fields}
+
+
+@admin.put("/stock-analysis/{entry_id}")
+async def update_stock_analysis(entry_id: Annotated[str, Path(min_length=1, max_length=200)], analysis: StockAnalysisInput):
+    ids = [ObjectId(entry_id), entry_id] if ObjectId.is_valid(entry_id) else [entry_id]
+    fields = analysis.model_dump(mode="json")
+    for key in ("purchased", "marketCapital", "mp", "monthlyQtyRange"):
+        if key not in analysis.model_fields_set:
+            fields.pop(key)
+    document = await app.state.stock_analysis.find_one_and_update(
+        {"_id": {"$in": ids}}, {"$set": fields}, return_document=ReturnDocument.AFTER,
+    )
+    if document is None:
+        raise HTTPException(status_code=404, detail="Stock analysis entry not found.")
+    return serialize_stock_analysis(document)
+
+
+app.include_router(auth_router)
+app.include_router(admin)
+app.include_router(shared)

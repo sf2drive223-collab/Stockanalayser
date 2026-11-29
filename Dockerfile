@@ -8,7 +8,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 RUN useradd --create-home appuser
-COPY main.py state.py tools.py portfolio.py upstox.py sectors.py start.py ./
+COPY main.py auth.py state.py tools.py portfolio.py upstox.py sectors.py start.py ./
 USER appuser
 
 EXPOSE 8000

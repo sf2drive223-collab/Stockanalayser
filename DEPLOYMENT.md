@@ -29,6 +29,7 @@ In Render's Environment settings, enter the values from your existing **backend*
 Optional: copy `UPSTOX_ACCESS_TOKEN` and `UPSTOX_INSTRUMENT_MAP` for portfolio quotes,
 and `NVIDIA_API_KEY`, `NVIDIA_MODEL`, `NVIDIA_INVOKE_URL` for sector suggestions.
 The observations and purchase-history screens do not require these optional providers.
+IPO and Stock analysis use manually entered records in MongoDB.
 Never put backend credentials in frontend variables or commit them to Git.
 The Docker build context excludes `.env`, virtual environments, tests, and local data files.
 
@@ -36,8 +37,8 @@ Allow the Render service's outbound addresses in MongoDB Atlas Network Access.
 Deploy, then open `https://YOUR-SERVICE.onrender.com/health` and verify `{"status":"ok"}`.
 Also check `/observations` to verify database reads.
 
-The API currently has no authentication. Anyone with network access to its public URL can read,
-add, edit, and delete observation records and read/add trades. Hosting does not add sign-in.
+Sign in as `pradeep003` to edit records, or as `guest005` to verify read-only access to IPO and Stock analysis.
+Sign-in uses only the username. Anyone who can reach the API can enter the admin username and edit records.
 
 Alternative Render Python runtime: build command `pip install -r requirements.txt`,
 start command `python start.py`, health check `/health`.

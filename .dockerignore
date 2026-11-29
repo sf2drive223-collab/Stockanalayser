@@ -2,6 +2,7 @@
 !Dockerfile
 !requirements.txt
 !main.py
+!auth.py
 !state.py
 !tools.py
 !portfolio.py

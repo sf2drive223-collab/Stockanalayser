@@ -22,6 +22,7 @@ class UpstoxQuotes:
     def __init__(self):
         self.lock = threading.Lock()
         self.instruments = {}
+        self.suggestion_catalog = {}
         self.quotes = {}
 
     def _json(self, url, token=None, compressed=False):
@@ -33,9 +34,18 @@ class UpstoxQuotes:
                 raw = response.read()
             return json.loads(gzip.decompress(raw) if compressed else raw)
         except HTTPError as error:
+            # A Cloudflare block is not evidence of an invalid access token.
+            try:
+                failure = json.loads(error.read())
+            except (ValueError, OSError):
+                failure = {}
             error.close()
-            if error.code in (401, 403):
+            if error.code == 403 and isinstance(failure, dict) and failure.get("cloudflare_error") is True:
+                raise MarketDataError("Upstox blocked the backend HTTP client (Cloudflare access denied). Contact Upstox support; enter the sector manually for now.") from None
+            if error.code == 401:
                 raise MarketDataError("Upstox authorization failed. Update the backend access token.") from None
+            if error.code == 403:
+                raise MarketDataError("Upstox denied access to this API. Check the token permissions or contact Upstox support.") from None
             if error.code == 429:
                 raise MarketDataError("Upstox rate limit reached. Retry shortly.") from None
             raise MarketDataError("Upstox market data is unavailable. Retry shortly.") from None
@@ -48,15 +58,38 @@ class UpstoxQuotes:
             return cached[1]
         items = self._json(f"https://assets.upstox.com/market-quote/instruments/exchange/{exchange}.json.gz", compressed=True)
         index = {}
+        suggestions = {}
         for item in items:
             if item.get("segment") != f"{exchange}_EQ" or item.get("instrument_type") != "EQ":
                 continue
             key = item["instrument_key"]
+            symbol = item.get("trading_symbol", "")
+            if symbol:
+                suggestions[key] = {"symbol": symbol, "name": item.get("name") or symbol,
+                                    "exchange": exchange, "instrumentKey": key}
             for alias in (item.get("trading_symbol"), item.get("name"), item.get("short_name")):
                 if alias:
                     index.setdefault(normalized(alias), set()).add(key)
         self.instruments[exchange] = (time.monotonic(), index)
+        self.suggestion_catalog[exchange] = list(suggestions.values())
         return index
+
+    def suggest(self, query, limit=8):
+        """Search public equity catalogs; a quote token is not required."""
+        exchange, term = (query.split(":", 1) if query.upper().startswith(("NSE:", "BSE:")) else ("NSE", query))
+        term = normalized(term)
+        if len(term) < 3:
+            return []
+        exchange = exchange.upper()
+        with self.lock:
+            self._catalog(exchange)
+            matches = [item for item in self.suggestion_catalog[exchange]
+                       if term in normalized(item["symbol"]) or term in normalized(item["name"])]
+            matches.sort(key=lambda item: (
+                normalized(item["symbol"]) != term,
+                not normalized(item["symbol"]).startswith(term),
+                not normalized(item["name"]).startswith(term), item["symbol"]))
+            return matches[:limit]
 
     def resolve(self, names):
         """Exact matches only; NSE default, BSE: prefix or explicit mapping."""

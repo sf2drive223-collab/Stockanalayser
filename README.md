@@ -15,7 +15,7 @@ The included Dockerfile and `start.py` use the host's `PORT` and exclude local s
    pip install -r requirements.txt
    ```
 
-2. Set `MONGODB_URI` to your Atlas connection string in `.env`. Set `DATABASE_NAME=TradingAPP` and `PURCHASES_COLLECTION=IOS` (or your preferred names). No app account or JWT secret is required.
+2. Set `MONGODB_URI` to your Atlas connection string in `.env`. Set `DATABASE_NAME=TradingAPP` and `PURCHASES_COLLECTION=IOS` (or your preferred names).
 
 3. Start the API:
 
@@ -27,9 +27,19 @@ Interactive API documentation is available at `http://localhost:8000/docs` while
 
 For a physical phone, configure the frontend with the computer's reachable LAN address (for example `http://192.168.x.x:8000`). Use an HTTPS URL when hosting the API publicly. Set `CORS_ORIGINS` to the web frontend's origins.
 
-Selecting MongoDB Cloud loads purchase history directly through the API, without registration or sign-in. MongoDB credentials stay on the server. The purchase API has no authentication; anyone who can reach it can read and add purchases, so keep it accessible only to you.
+Enter `pradeep003` to read and edit records, or `guest005` to view, filter, and refresh the IPO and Stock analysis tables. Sign-in uses only the username, so anyone with access to the API can select the admin account. The API checks the session role on each request. Sessions stay in app memory and expire after eight hours. MongoDB stores the session digests and expires them automatically.
 
 ## Screens and record categories
+
+Stock name fields in purchase entry, Add observations, and Edit observation offer up to eight
+suggestions after three letters and a short typing pause. Search matches company names or
+symbols in Upstox's public equity catalog, cached for 24 hours. NSE is the default; type
+`BSE:` before the query to search BSE. Selecting a suggestion fills the full company name
+(`BSE:Company Name` for BSE); manual names remain supported. `GET /stock-suggestions?q=tata`
+provides the results without an Upstox token. Catalog failures leave manual entry available.
+Deploy the backend changes before exporting and deploying the updated frontend.
+
+Sector values are entered manually.
 
 - Analysis: available in the screen dropdown. Lists all saved MongoDB observations in a table with Stock name and Category (the chosen stock sector). Tap a name to read the original description/analysis, sector, and listing date; use Back to all observations to return to the table. Older observations without a sector show Uncategorized. The list reloads on entry and supports Refresh. `GET /observations` returns all observations without the old 500-record limit.
 
@@ -75,4 +85,4 @@ Portfolio value is remaining signed quantity × last traded price. Open short po
 
 The frontend handles forms, display formatting, requests, and device persistence. It requests calculations after a brief pause in typing, discards outdated responses, and shows loading/error/retry states. The Python backend must be reachable for calculations and new saves to either storage option. Previously saved device history can still be read locally.
 
-Run backend checks with `python -m unittest discover -v`. The tests use mocks and do not connect to MongoDB. `calculation_reference.json` contains reference results captured from the JavaScript formulas before migration.
+Run backend checks with `python -m unittest discover -s test -v`. The tests use mocks and do not connect to MongoDB. `calculation_reference.json` contains reference results captured from the JavaScript formulas before migration.

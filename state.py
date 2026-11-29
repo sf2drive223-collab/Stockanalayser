@@ -36,3 +36,37 @@ class ObservationInput(BaseModel):
     observationCategory: str = Field(default="", max_length=100)
     listingDate: date
     description: str = Field(min_length=1, max_length=10000)
+
+
+class IpoInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    ipoName: str = Field(min_length=1, max_length=200)
+    ipoDate: date | None = None
+    closeDate: date | None = None
+    listingDate: date | None = None
+    lotSize: int | None = Field(default=None, strict=True, gt=0, le=9_007_199_254_740_991)
+    minimumInvestment: int | None = Field(default=None, strict=True, ge=0, le=9_007_199_254_740_991)
+    priceRange: str = Field(default="", max_length=200)
+    approxGmp: int | None = Field(default=None, strict=True, ge=-9_007_199_254_740_991, le=9_007_199_254_740_991)
+    listingPrice: int | None = Field(default=None, strict=True, ge=0, le=9_007_199_254_740_991)
+    issueSize: int | None = Field(default=None, strict=True, ge=0, le=9_007_199_254_740_991)
+    participated: Literal["Yes", "No", "Need to Participate"] | None = None
+    status: Literal["Allotted", "Not allotted", "Waiting", "Not participated"] | None = None
+    observations: str = Field(default="", max_length=10000)
+
+
+class StockAnalysisInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    stockName: str = Field(min_length=1, max_length=200)
+    sector: str = Field(default="", max_length=100)
+    category: str = Field(default="", max_length=100)
+    mainBusiness: str = Field(default="", max_length=10000)
+    investment: str = Field(default="", max_length=200)
+    purchased: Literal["Continuous", "Yes", "No", ""] = ""
+    marketCapital: int | None = Field(default=None, strict=True, ge=0, le=9_007_199_254_740_991)
+    entryDate: date | None = None
+    mp: int | None = Field(default=None, strict=True, ge=0, le=9_007_199_254_740_991)
+    monthlyQtyRange: int | None = Field(default=None, strict=True, ge=0, le=9_007_199_254_740_991)
+    observation: str = Field(default="", max_length=10000)

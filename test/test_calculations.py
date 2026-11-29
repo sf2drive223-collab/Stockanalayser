@@ -17,7 +17,7 @@ import main
 
 class FormulaTests(unittest.TestCase):
     def test_matches_original_javascript(self):
-        cases = json.loads(Path(__file__).with_name("calculation_reference.json").read_text())
+        cases = json.loads((Path(__file__).resolve().parents[1] / "calculation_reference.json").read_text())
         for case in cases:
             quantity, buy, sell, trading_type = case["args"]
             with self.subTest(args=case["args"]):
