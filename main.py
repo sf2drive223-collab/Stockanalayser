@@ -2,7 +2,9 @@
 
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from hashlib import sha256
 from typing import Annotated, Literal
+from unicodedata import normalize
 import os
 import re
 from uuid import uuid4
@@ -14,9 +16,10 @@ from fastapi import APIRouter, Depends, FastAPI, HTTPException, Path, Query, sta
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from pymongo import AsyncMongoClient, ReturnDocument
+from pymongo.errors import DuplicateKeyError
 from auth import current_account, require_admin, router as auth_router
 from tools import break_even_price, calculate, purchase_value, stock_details, stock_query, stock_summary
-from state import IpoInput, ObservationInput, PurchaseInput, StockAnalysisInput, StockCategoryFilter, TradeInput
+from state import HoldingInput, HoldingInvestmentInput, HoldingPurchaseInput, IpoInput, ObservationInput, PurchaseInput, StockAnalysisInput, StockCategoryFilter, TradeInput
 from portfolio import transactions, positions, valuation, total_invested
 from upstox import market, MarketDataError
 from sectors import enrich_sectors
@@ -42,6 +45,7 @@ async def lifespan(app: FastAPI):
     database = client[DATABASE_NAME]
     app.state.purchases = database[PURCHASES_COLLECTION]
     app.state.stock_analysis = database[f"{PURCHASES_COLLECTION}_stock_analysis"]
+    app.state.holdings = database[f"{PURCHASES_COLLECTION}_holdings"]
     app.state.sessions = database[f"{PURCHASES_COLLECTION}_sessions"]
     try:
         await app.state.sessions.create_index("expiresAt", expireAfterSeconds=0)
@@ -297,7 +301,7 @@ async def save_stock_analysis(analysis: StockAnalysisInput):
 async def update_stock_analysis(entry_id: Annotated[str, Path(min_length=1, max_length=200)], analysis: StockAnalysisInput):
     ids = [ObjectId(entry_id), entry_id] if ObjectId.is_valid(entry_id) else [entry_id]
     fields = analysis.model_dump(mode="json")
-    for key in ("purchased", "marketCapital", "mp", "monthlyQtyRange"):
+    for key in ("purchased", "stockType", "marketCapital", "mp", "monthlyQtyRange"):
         if key not in analysis.model_fields_set:
             fields.pop(key)
     document = await app.state.stock_analysis.find_one_and_update(
@@ -306,6 +310,175 @@ async def update_stock_analysis(entry_id: Annotated[str, Path(min_length=1, max_
     if document is None:
         raise HTTPException(status_code=404, detail="Stock analysis entry not found.")
     return serialize_stock_analysis(document)
+
+
+def holding_purchase_history(document: dict) -> list[dict]:
+    if "purchaseHistory" in document:
+        return document["purchaseHistory"]
+    if document.get("invested") is True and document.get("quantity") is not None:
+        # The original holding represented one purchase before history was introduced.
+        return [{
+            "holdingDate": document["holdingDate"],
+            "quantity": document["quantity"],
+            "purchasePrice": document.get("purchasePrice"),
+        }]
+    return []
+
+
+def purchase_id(entry: dict, index: int) -> str:
+    return entry.get("purchaseId") or f"legacy-{index}"
+
+
+def serialize_holding(document: dict) -> dict:
+    return {
+        **{key: value for key, value in document.items() if key not in {"_id", "createdAt"}},
+        "id": str(document["_id"]),
+        "purchaseHistory": [
+            {**entry, "purchaseId": purchase_id(entry, index)}
+            for index, entry in enumerate(holding_purchase_history(document))
+        ],
+    }
+
+
+@shared.get("/holdings")
+async def get_holdings():
+    cursor = app.state.holdings.find({}, {"createdAt": 0}).sort([("holdingDate", -1), ("createdAt", -1), ("_id", 1)])
+    return {"holdings": [serialize_holding(document) for document in await cursor.to_list(length=None)]}
+
+
+@admin.post("/holdings", status_code=status.HTTP_201_CREATED)
+async def save_holding(holding: HoldingInput):
+    fields = holding.model_dump(mode="json", exclude={"requestId"})
+    fields["stockName"] = " ".join(holding.stockName.split())
+    stock_key = " ".join(normalize("NFKC", holding.stockName).casefold().split())
+    holding_id = sha256(f"{holding.category}:{stock_key}".encode()).hexdigest()
+    document = {"_id": holding_id, **fields, "createdAt": datetime.now(timezone.utc)}
+    if holding.invested and (holding.requestId or holding.orderType == "Sell"):
+        document["purchaseHistory"] = [{
+            "holdingDate": fields["holdingDate"], "quantity": holding.quantity,
+            "purchasePrice": holding.purchasePrice, "orderType": holding.orderType,
+            "purchaseId": holding.requestId or uuid4().hex,
+        }]
+    try:
+        await app.state.holdings.insert_one(document)
+    except DuplicateKeyError:
+        if holding.invested and holding.quantity is not None:
+            return await record_holding_purchase(holding_id, HoldingPurchaseInput(
+                holdingDate=holding.holdingDate, quantity=holding.quantity,
+                purchasePrice=holding.purchasePrice, orderType=holding.orderType, requestId=holding.requestId,
+            ))
+        raise HTTPException(status_code=409, detail="This stock is already in that category.") from None
+    return serialize_holding(document)
+
+
+@admin.put("/holdings/{holding_id}/invested")
+async def update_holding_investment(
+    holding_id: Annotated[str, Path(pattern=r"^[0-9a-f]{64}$")],
+    update: HoldingInvestmentInput,
+):
+    collection = app.state.holdings
+    query = {"_id": holding_id}
+    if update.invested:
+        query["$or"] = [{"quantity": {"$gt": 0}}, {"purchaseHistory.0": {"$exists": True}}]
+    document = await collection.find_one_and_update(
+        query, {"$set": {"invested": update.invested}}, return_document=ReturnDocument.AFTER,
+    )
+    if document is None:
+        if update.invested and await collection.find_one({"_id": holding_id}, {"_id": 1}) is not None:
+            raise HTTPException(status_code=422, detail="Record a purchase with its quantity to mark this holding as invested.")
+        raise HTTPException(status_code=404, detail="Holding not found.")
+    return serialize_holding(document)
+
+
+@admin.post("/holdings/{holding_id}/purchases", status_code=status.HTTP_201_CREATED)
+async def record_holding_purchase(
+    holding_id: Annotated[str, Path(pattern=r"^[0-9a-f]{64}$")],
+    purchase: HoldingPurchaseInput,
+):
+    collection = app.state.holdings
+    holding = await collection.find_one({"_id": holding_id})
+    if holding is None:
+        raise HTTPException(status_code=404, detail="Holding not found.")
+    history = holding_purchase_history(holding)
+    entry = purchase.model_dump(mode="json", exclude={"requestId"})
+
+    def matches_order(item: dict) -> bool:
+        existing_fields = {"orderType": "Buy", **item}
+        return all(existing_fields.get(key) == value for key, value in entry.items())
+
+    if purchase.requestId:
+        existing = next((item for item in history if item.get("purchaseId") == purchase.requestId), None)
+        if existing is not None:
+            if matches_order(existing):
+                return serialize_holding(holding)
+            raise HTTPException(status_code=409, detail="This purchase was already saved. Refresh to see it.")
+    elif any(matches_order(item) for item in history):
+        return serialize_holding(holding)
+    entry["purchaseId"] = purchase.requestId or uuid4().hex
+    return await save_holding_history(holding, history, [*history, entry])
+
+
+async def save_holding_history(holding: dict, history: list[dict], updated_history: list[dict]):
+    query = {"_id": holding["_id"]}
+    if "purchaseHistory" in holding:
+        query["purchaseHistory"] = history
+    else:
+        query.update({"purchaseHistory": {"$exists": False}, "invested": holding["invested"]})
+    updated = await app.state.holdings.find_one_and_update(
+        query, {"$set": {"purchaseHistory": updated_history, "invested": bool(updated_history)}},
+        return_document=ReturnDocument.AFTER,
+    )
+    if updated is None:
+        raise HTTPException(status_code=409, detail="This holding changed. Refresh and try again.")
+    return serialize_holding(updated)
+
+
+async def find_holding_purchase(holding_id: str, purchase_ref: str) -> tuple[dict, list[dict], int]:
+    holding = await app.state.holdings.find_one({"_id": holding_id})
+    if holding is None:
+        raise HTTPException(status_code=404, detail="Holding not found.")
+    history = holding_purchase_history(holding)
+    matches = [index for index, item in enumerate(history) if purchase_id(item, index) == purchase_ref]
+    if not matches:
+        # Older builds use the date as the reference.
+        matches = [index for index, item in enumerate(history) if item["holdingDate"] == purchase_ref]
+    if not matches:
+        raise HTTPException(status_code=404, detail="Purchase not found.")
+    if len(matches) > 1:
+        raise HTTPException(status_code=409, detail="Several purchases share this date. Update the app and select a purchase.")
+    return holding, history, matches[0]
+
+
+@admin.put("/holdings/{holding_id}/purchases/{purchase_ref}")
+async def edit_holding_purchase(
+    holding_id: Annotated[str, Path(pattern=r"^[0-9a-f]{64}$")],
+    purchase_ref: Annotated[str, Path(min_length=1, max_length=90)],
+    purchase: HoldingPurchaseInput,
+):
+    holding, history, index = await find_holding_purchase(holding_id, purchase_ref)
+    updated_history = list(history)
+    updated_history[index] = {
+        **purchase.model_dump(mode="json", exclude={"requestId"}),
+        # Older apps send no order type when editing a purchase.
+        "orderType": purchase.orderType if "orderType" in purchase.model_fields_set else history[index].get("orderType", "Buy"),
+        "purchaseId": purchase_id(history[index], index),
+    }
+    return await save_holding_history(holding, history, updated_history)
+
+
+@admin.delete("/holdings/{holding_id}/purchases/{purchase_ref}")
+async def delete_holding_purchase(
+    holding_id: Annotated[str, Path(pattern=r"^[0-9a-f]{64}$")],
+    purchase_ref: Annotated[str, Path(min_length=1, max_length=90)],
+):
+    holding, history, index = await find_holding_purchase(holding_id, purchase_ref)
+    # Keep references to older purchases stable when their positions change.
+    updated_history = [
+        {**entry, "purchaseId": purchase_id(entry, position)}
+        for position, entry in enumerate(history)
+        if position != index
+    ]
+    return await save_holding_history(holding, history, updated_history)
 
 
 app.include_router(auth_router)

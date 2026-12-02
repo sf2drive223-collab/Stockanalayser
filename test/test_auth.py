@@ -59,6 +59,7 @@ class AuthTests(unittest.IsolatedAsyncioTestCase):
         records.insert_one = AsyncMock(return_value=SimpleNamespace(inserted_id="new-record"))
         records.find_one_and_update = AsyncMock(return_value={"_id": "id", "stockName": "Example"})
         with patch.object(app.state, "sessions", session_collection, create=True), \
+                patch.object(app.state, "holdings", records, create=True), \
                 patch.object(app.state, "purchases", records, create=True), patch.object(app.state, "stock_analysis", records, create=True):
             self.assertEqual((await request("GET", "/health"))[0], 200)
             self.assertEqual((await request("GET", "/ipos"))[0], 401)
@@ -70,12 +71,16 @@ class AuthTests(unittest.IsolatedAsyncioTestCase):
             guest_token = guest["token"]
             self.assertIn(fingerprint(guest_token), sessions)
             self.assertNotIn(guest_token, sessions)
-            for path in ("/ipos", "/stock-analysis"):
+            for path in ("/ipos", "/stock-analysis", "/holdings"):
                 self.assertEqual((await request("GET", path, token=guest_token))[0], 200)
             self.assertEqual((await request("GET", "/purchases", token=guest_token))[0], 403)
             for method, path in (
                 ("POST", "/ipos"), ("PUT", "/ipos/id"), ("POST", "/stock-analysis"), ("PUT", "/stock-analysis/id"),
                 ("POST", "/purchases"), ("POST", "/observations"), ("PUT", "/observations/id"), ("DELETE", "/observations/id"),
+                ("POST", "/holdings"), ("PUT", f"/holdings/{'0' * 64}/invested"),
+                ("POST", f"/holdings/{'0' * 64}/purchases"),
+                ("PUT", f"/holdings/{'0' * 64}/purchases/2026-12-01"),
+                ("DELETE", f"/holdings/{'0' * 64}/purchases/legacy-0"),
             ):
                 self.assertEqual((await request(method, path, {}, guest_token))[0], 403, path)
             records.insert_one.assert_not_awaited()
