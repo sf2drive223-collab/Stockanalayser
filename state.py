@@ -83,6 +83,8 @@ HoldingQuantity = Annotated[int, Field(strict=True, gt=0, le=1_000_000_000)]
 class HoldingTradeFields(BaseModel):
     holdingDate: date
     purchasePrice: float | None = Field(default=None, strict=True, ge=0, le=9_007_199_254_740_991, allow_inf_nan=False)
+    unitPrice: float | None = Field(default=None, strict=True, ge=0, le=9_007_199_254_740_991, allow_inf_nan=False)
+    totalInvested: float | None = Field(default=None, strict=True, ge=0, le=9_007_199_254_740_991, allow_inf_nan=False)
     orderType: Literal["Buy", "Sell"] = "Buy"
     requestId: str | None = Field(default=None, pattern=r"^client-[a-z0-9-]{1,80}$")
 

@@ -321,6 +321,8 @@ def holding_purchase_history(document: dict) -> list[dict]:
             "holdingDate": document["holdingDate"],
             "quantity": document["quantity"],
             "purchasePrice": document.get("purchasePrice"),
+            "unitPrice": document.get("unitPrice"),
+            "totalInvested": document.get("totalInvested"),
         }]
     return []
 
@@ -353,10 +355,12 @@ async def save_holding(holding: HoldingInput):
     stock_key = " ".join(normalize("NFKC", holding.stockName).casefold().split())
     holding_id = sha256(f"{holding.category}:{stock_key}".encode()).hexdigest()
     document = {"_id": holding_id, **fields, "createdAt": datetime.now(timezone.utc)}
-    if holding.invested and (holding.requestId or holding.orderType == "Sell"):
+    if holding.invested and (holding.requestId or holding.orderType == "Sell"
+                             or holding.unitPrice is not None or holding.totalInvested is not None):
         document["purchaseHistory"] = [{
             "holdingDate": fields["holdingDate"], "quantity": holding.quantity,
-            "purchasePrice": holding.purchasePrice, "orderType": holding.orderType,
+            "purchasePrice": holding.purchasePrice, "unitPrice": holding.unitPrice,
+            "totalInvested": holding.totalInvested, "orderType": holding.orderType,
             "purchaseId": holding.requestId or uuid4().hex,
         }]
     try:
@@ -365,7 +369,8 @@ async def save_holding(holding: HoldingInput):
         if holding.invested and holding.quantity is not None:
             return await record_holding_purchase(holding_id, HoldingPurchaseInput(
                 holdingDate=holding.holdingDate, quantity=holding.quantity,
-                purchasePrice=holding.purchasePrice, orderType=holding.orderType, requestId=holding.requestId,
+                purchasePrice=holding.purchasePrice, unitPrice=holding.unitPrice, totalInvested=holding.totalInvested,
+                orderType=holding.orderType, requestId=holding.requestId,
             ))
         raise HTTPException(status_code=409, detail="This stock is already in that category.") from None
     return serialize_holding(document)
@@ -459,6 +464,7 @@ async def edit_holding_purchase(
     updated_history = list(history)
     updated_history[index] = {
         **purchase.model_dump(mode="json", exclude={"requestId"}),
+        **{key: history[index].get(key) for key in ("unitPrice", "totalInvested") if key not in purchase.model_fields_set},
         # Older apps send no order type when editing a purchase.
         "orderType": purchase.orderType if "orderType" in purchase.model_fields_set else history[index].get("orderType", "Buy"),
         "purchaseId": purchase_id(history[index], index),

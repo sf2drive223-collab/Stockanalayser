@@ -98,7 +98,8 @@ class HoldingsTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_add_stock_records_a_backdated_purchase_for_existing_plan(self):
         draft = HoldingInput(stockName="ICICI Prudential Gold ETF", category="Monthly", holdingDate="2026-11-30",
-                             quantity=24, purchasePrice=106.55, invested=True, requestId="client-test")
+                             quantity=24, unitPrice=106.55, totalInvested=2580.20,
+                             invested=True, requestId="client-test")
         collection = MagicMock()
         collection.insert_one = AsyncMock(side_effect=DuplicateKeyError("duplicate"))
 
@@ -115,7 +116,8 @@ class HoldingsTests(unittest.IsolatedAsyncioTestCase):
             saved = await save_holding(draft)
         self.assertEqual(saved["holdingDate"], "2026-12-01")
         self.assertEqual(saved["purchaseHistory"], [{
-            "holdingDate": "2026-11-30", "quantity": 24, "purchasePrice": 106.55,
+            "holdingDate": "2026-11-30", "quantity": 24, "purchasePrice": None,
+            "unitPrice": 106.55, "totalInvested": 2580.20,
             "orderType": "Buy", "purchaseId": "client-test",
         }])
         self.assertEqual(collection.find_one_and_update.call_args.args[0]["_id"], saved["id"])
